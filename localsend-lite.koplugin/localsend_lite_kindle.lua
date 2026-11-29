@@ -44,29 +44,73 @@ local function waitForProcess(process_id, timeout, wait_on_ui)
             return false, "timed out after " .. timeout .. " seconds"
         end
         if waiting_coroutine then
-            ui_manager:scheduleIn(0.05, function()
+            ui_manager:scheduleIn(0.02, function()
                 local resumed, failure = coroutine.resume(waiting_coroutine)
                 if not resumed then require("logger").warn("LocalSend Lite firewall", failure) end
             end)
             coroutine.yield()
         else
-            socket.sleep(0.05)
+            socket.sleep(0.02)
         end
     end
 end
 
-local function runIptables(operation, rule, wait_on_ui)
+local BATCH_HELPERS = [[
+r1() { iptables "$1" INPUT -i "$2" -d "$3" -p tcp --dport "$4" -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT; }
+r2() { iptables "$1" OUTPUT -o "$2" -s "$3" -p tcp --sport "$4" -m conntrack --ctstate ESTABLISHED -j ACCEPT; }
+r3() { iptables "$1" INPUT -i "$2" -d "$6" -p udp --dport "$5" -j ACCEPT; }
+r4() { iptables "$1" OUTPUT -o "$2" -s "$3" -d "$6" -p udp --dport "$5" -j ACCEPT; }
+]]
+
+local OPEN_BATCH_SCRIPT = BATCH_HELPERS .. [[
+r1 -I "$@" || exit 1
+r2 -I "$@" || { r1 -D "$@"; exit 1; }
+r3 -I "$@" || { r2 -D "$@"; r1 -D "$@"; exit 1; }
+r4 -I "$@" || { r3 -D "$@"; r2 -D "$@"; r1 -D "$@"; exit 1; }
+]]
+
+local CLOSE_BATCH_SCRIPT = BATCH_HELPERS .. [[
+ok=0
+r4 -D "$@" || ok=1
+r3 -D "$@" || ok=1
+r2 -D "$@" || ok=1
+r1 -D "$@" || ok=1
+exit "$ok"
+]]
+
+local function runIptablesBatch(script, interface, address, transfer_port, discovery_port, group, timeout, wait_on_ui)
     local ffi = require("ffi")
-    local command_arguments = { "/bin/sh", "-c", 'exec iptables "$@"', "localsend-lite", operation, unpack(rule) }
+    local command_arguments = {
+        "/bin/sh", "-c", script, "localsend-lite",
+        interface, address, tostring(transfer_port), tostring(discovery_port), group,
+    }
     local process_id = require("ffi/util").runInSubProcess(function()
         ffi.C.execl(command_arguments[1], unpack(command_arguments, 1, #command_arguments + 1))
         ffi.C._exit(127)
     end)
-    return waitForProcess(process_id, FIREWALL_COMMAND_TIMEOUT, wait_on_ui)
+    return waitForProcess(process_id, timeout, wait_on_ui)
 end
 
 function KindleNetwork.openFirewall(interface, address, transfer_port, discovery_port, group, iptables, diagnostic)
-    iptables = iptables or runIptables
+    if not iptables then
+        local batch_timeout = FIREWALL_COMMAND_TIMEOUT * 4 + 2
+        local opened, failure = runIptablesBatch(OPEN_BATCH_SCRIPT,
+            interface, address, transfer_port, discovery_port, group, batch_timeout, true)
+        if not opened then
+            if diagnostic then diagnostic("firewall.rule.failed", "-I", "batch", failure) end
+            return nil, "Could not open the LocalSend ports on the Kindle Wi-Fi firewall"
+        end
+        local open = true
+        return function()
+            if not open then return end
+            open = false
+            local removed = runIptablesBatch(CLOSE_BATCH_SCRIPT,
+                interface, address, transfer_port, discovery_port, group, batch_timeout, true)
+            if not removed then require("logger").warn("LocalSend Lite could not remove all Kindle firewall rules") end
+            return removed
+        end
+    end
+
     local rules = {
         { "INPUT", "-i", interface, "-d", address, "-p", "tcp", "--dport", tostring(transfer_port),
             "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED", "-j", "ACCEPT" },
@@ -93,23 +137,7 @@ function KindleNetwork.openFirewall(interface, address, transfer_port, discovery
     end
     local function closeFirewall()
         if #applied_rules == 0 then return end
-        local removed
-        if iptables == runIptables then
-            -- Start all cleanup in a subprocess so it can finish after KOReader exits.
-            local ffi = require("ffi")
-            local cleanup_process = require("ffi/util").runInSubProcess(function()
-                ffi.C._exit(removeRules(false) and 0 or 1)
-            end)
-            if cleanup_process then
-                local cleanup_timeout = FIREWALL_COMMAND_TIMEOUT * #applied_rules + 2
-                applied_rules = {}
-                removed = waitForProcess(cleanup_process, cleanup_timeout, true)
-            else
-                removed = removeRules(true)
-            end
-        else
-            removed = removeRules(true)
-        end
+        local removed = removeRules(true)
         if not removed then require("logger").warn("LocalSend Lite could not remove all Kindle firewall rules") end
         return removed
     end

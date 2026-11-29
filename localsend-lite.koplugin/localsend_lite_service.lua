@@ -236,7 +236,7 @@ function Service:prepare(task, stream, headers, address)
     local session = {
         id = Identity.randomId(), address = address, alias = request.info.alias,
         fingerprint = task.remote_fingerprint,
-        files = {}, ordered_files = {}, remaining = 0, saved = 0,
+        files = {}, ordered_files = {}, messages = {}, remaining = 0, saved = 0,
         total_files = 0, total_bytes = 0, received_bytes = 0, upload_count = 0,
         expires = socket.gettime() + APPROVAL_TIMEOUT,
     }
@@ -252,8 +252,15 @@ function Service:prepare(task, stream, headers, address)
         -- LocalSend puts a standalone message in preview. A .txt attachment
         -- uses the normal file upload and has no message preview.
         local media_type = entry.fileType:lower():match("^%s*([^;%s]+)")
-        local is_message = media_type == "text/plain" and type(entry.preview) == "string"
-        if not is_message then
+        local is_message = media_type == "text/plain" and type(entry.preview) == "string" and #entry.preview > 0
+        if is_message then
+            session.messages[#session.messages + 1] = {
+                id = file_id,
+                name = safeName(entry.fileName) or "message.txt",
+                text = entry.preview,
+                size = entry.size,
+            }
+        else
             local file = { size = entry.size, token = Identity.randomId(), received_bytes = 0 }
             file.name = safeName(entry.fileName)
             if not file.name then return rejectOffer(400, "invalid file name") end
@@ -264,13 +271,13 @@ function Service:prepare(task, stream, headers, address)
             session.total_bytes = session.total_bytes + file.size
         end
     end
-    if session.remaining == 0 then
+    if session.remaining == 0 and #session.messages == 0 then
         return rejectOffer(offered_count == 0 and 400 or 403, "no supported files")
     end
     session.total_files = session.remaining
     self.incoming = session
     task.preparing_session = session
-    self:emit("diagnostic", "receive.offered", session.alias, session.total_files, session.total_bytes)
+    self:emit("diagnostic", "receive.offered", session.alias, session.total_files, session.total_bytes, #session.messages)
     self:emit("offer", session, function(accepted)
         if self.incoming == session then
             session.accepted = accepted == true
@@ -292,15 +299,27 @@ function Service:prepare(task, stream, headers, address)
         if session.accepted == false then return rejectOffer(403, "declined") end
         return rejectOffer(408, "approval timeout")
     end
+    task.preparing_session = nil
+    if session.remaining == 0 then
+        if self.incoming == session then self.incoming = nil end
+        stream:respond(204)
+        self:emit("diagnostic", "receive.accepted_text", #session.messages)
+        for _, message in ipairs(session.messages) do
+            self:emit("receivedText", message.text, session, message)
+        end
+        return
+    end
     local tokens = {}
     for file_id, file in pairs(session.files) do
         tokens[file_id] = file.token
     end
     stream:respond(200, json.encode({ sessionId = session.id, files = tokens }))
-    task.preparing_session = nil
     self:emit("diagnostic", "receive.accepted", session.total_files)
     for _, file in ipairs(session.ordered_files) do
         self:emit("diagnostic", "receive.expected", file.name, file.size)
+    end
+    for _, message in ipairs(session.messages) do
+        self:emit("receivedText", message.text, session, message)
     end
 end
 
@@ -430,6 +449,43 @@ function Service:file(path, file_type)
     }
 end
 
+function Service:text(content, filename)
+    assert(type(content) == "string" and #content > 0, "Enter text to send.")
+    assert(#content <= Http.MAX_BODY, "Text is too large to send")
+    local name = safeName(filename or "message.txt") or "message.txt"
+    return {
+        id = Identity.randomId(),
+        fileName = name,
+        size = #content,
+        fileType = "text/plain",
+        preview = #content <= 131072 and content or nil,
+        content = content,
+    }
+end
+
+function Service:saveText(text, preferred_name)
+    assert(type(text) == "string", "Invalid text content")
+    local name = safeName(preferred_name or "message.txt") or "message.txt"
+    if not name:lower():match("%.txt$") then name = name .. ".txt" end
+    local destination = availablePath(self.receive_directory, name)
+    local partial_path = self.receive_directory .. "/.localsend-lite-" .. Identity.randomId() .. ".part"
+    local handle, open_error = io.open(partial_path, "wb")
+    if not handle then return nil, open_error end
+    local ok, write_error = handle:write(text)
+    local closed, close_error = handle:close()
+    if not ok or not closed then
+        os.remove(partial_path)
+        return nil, write_error or close_error
+    end
+    local renamed, rename_error = os.rename(partial_path, destination)
+    if not renamed then
+        os.remove(partial_path)
+        return nil, rename_error
+    end
+    self:emit("diagnostic", "receive.text_saved", destination:match("[^/]+$"), #text)
+    return destination
+end
+
 function Service:send(peer, files, pin, callback)
     if self.outgoing then callback(false, "A transfer is already in progress"); return end
     self:emit("diagnostic", "send.started", peer.alias, #files)
@@ -438,7 +494,7 @@ function Service:send(peer, files, pin, callback)
     for _, file in ipairs(files) do
         offered_files[file.id] = {
             id = file.id, fileName = file.fileName, size = file.size,
-            fileType = file.fileType,
+            fileType = file.fileType, preview = file.preview,
         }
     end
     local task = self:addTask(function(send_task)
@@ -462,7 +518,7 @@ function Service:send(peer, files, pin, callback)
                     sessionId = outgoing.session_id, fileId = file.id, token = token,
                 })
                 status = Http.request(send_task, peer, self.identity.client, upload_url,
-                    nil, "application/octet-stream", file)
+                    file.path and nil or file.content, "application/octet-stream", file.path and file or nil)
                 self:emit("diagnostic", "send.response", file.fileName, status)
                 if status < 200 or status >= 300 then return false, status end
                 sent_count = sent_count + 1

@@ -30,7 +30,7 @@ require("setupkoenv")
 G_defaults = require("luadefaults"):open()
 G_reader_settings = require("luasettings"):open(os.getenv("KO_HOME") .. "/settings.reader.lua")
 G_reader_settings:saveSetting("extra_plugin_paths", { arg[1] })
-G_reader_settings:saveSetting("localsend-lite", { port = 53321, alias = "KOReader (Emulator)" })
+G_reader_settings:saveSetting("localsend-lite", { port = 53321 })
 local Device = require("device")
 local screenshot_directory = os.getenv("LOCALSEND_UI_SCREENSHOTS")
 local function captureDialog(name, dialog)
@@ -64,9 +64,11 @@ for index = 2, #filemanager_order do assert(filemanager_order[index] ~= "localse
 plugin.addToMainMenu({ ui = { document = true } }, {})
 assert(require("ui/elements/reader_menu_order").tools[1] == "localsend-lite")
 local actions = menu_item.sub_item_table
-assert(menu_item.text == "LocalSend Lite" and #actions == 2)
-assert(actions[1].text == "Send files" and actions[2].text == "Receive files")
-actions[2].callback()
+assert(menu_item.text == "LocalSend Lite" and #actions == 6)
+assert(actions[1].text == "Send files" and actions[2].text == "Send text" and actions[3].text == "Receive")
+assert(actions[4].text == "Device name" and actions[4].text_func() == "Device name")
+assert(actions[5].text_func() == "Keep-alive: 5 min" and not actions[6].enabled_func())
+actions[3].callback()
 assert(plugin.service and plugin.receive_dialog)
 local alias = plugin.service.info.alias
 assert(alias:match("^%a+ %a+$") and not alias:find("KOReader", 1, true))
@@ -134,8 +136,32 @@ plugin.service.incoming = nil
 plugin:updateReceiveStatus()
 assert(plugin.receive_dialog.title == "LocalSend Lite")
 assert(plugin.receive_dialog.status_widget.text:find("Waiting for files as", 1, true))
+
+local text_offer = {
+    alias = "Gentle Kiwi", ordered_files = {}, total_files = 0,
+    messages = {{ id = "msg-1", name = "message.txt", text = "Hello from phone\nLine 2", size = 23 }},
+}
+local text_accepted
+plugin:showOffer(text_offer, function(accepted) text_accepted = accepted end)
+assert(plugin.offer_dialog.text:find("Receive text from 「Gentle Kiwi」?", 1, true))
+assert(plugin.offer_dialog.text:find("Hello from phone Line 2", 1, true))
+plugin.offer_dialog.ok_callback()
+assert(text_accepted and not plugin.offer_dialog)
+assert(plugin.receive_dialog.status_widget.text:find("Waiting for files as", 1, true))
+plugin:showReceivedText(text_offer.messages[1].text, text_offer, text_offer.messages[1])
+assert(plugin.received_text_viewer and plugin.received_text_viewer.text == "Hello from phone\nLine 2")
+for _, button in ipairs(plugin.received_text_viewer.buttons_table[1]) do
+    if button.text == "Save as .txt" then button.callback() end
+end
+local saved_msg = assert(io.open(os.getenv("KO_HOME") .. "/message.txt", "rb"))
+assert(saved_msg:read("*a") == "Hello from phone\nLine 2")
+saved_msg:close()
+plugin:closeWidget("received_text_viewer")
+
 plugin.receive_dialog:onClose()
-assert(not plugin.service and not plugin.receive_dialog)
+assert(plugin.service and plugin.active_mode == "idle" and not plugin.receive_dialog and actions[6].enabled_func())
+actions[6].callback()
+assert(not plugin.service and not plugin.poll and not actions[6].enabled_func())
 
 local sample_path = os.getenv("KO_HOME") .. "/sample.epub"
 local sample = assert(io.open(sample_path, "wb"))
@@ -220,7 +246,81 @@ picker:onMenuSelect(assert(findFile(sample_path)))
 picker:onLeftButtonTap()
 assert(plugin.peer_menu == device_menu and #plugin.send_files == 1 and plugin.send_files[1].path == sample_path)
 device_menu:onClose()
+assert(plugin.service and plugin.active_mode == "idle" and not plugin.peer_menu)
+plugin:stop()
 assert(not plugin.service and not plugin.poll and not plugin.peer_menu)
+
+actions[2].callback()
+assert(not plugin.service, "Opening Send text should work offline")
+local text_input = assert(plugin.text_input_dialog)
+text_input:setInputText("Manual note")
+for _, button in ipairs(text_input.buttons[1]) do
+    if button.text == "Send" then button.callback() end
+end
+assert(plugin.peer_menu and plugin.send_kind == "text" and plugin.send_text == "Manual note")
+assert(not plugin.auto_close_after_send)
+assert(plugin.peer_menu.item_table[1].text == "Edit text…")
+assert(plugin.peer_menu.item_table[2].text == "Preview text")
+plugin.peer_menu:onMenuSelect(plugin.peer_menu.item_table[2])
+local text_preview = assert(findWidget(require("ui/widget/textviewer")))
+assert(text_preview.text == "Manual note")
+UIManager:close(text_preview)
+plugin.service:remember("192.168.0.2", {
+    alias = "Quiet Peach", version = "2.2", protocol = "http", port = 53317, fingerprint = "test",
+})
+plugin:updatePeers()
+local finish_text_send
+plugin.service.send = function(_, _, items, _, callback)
+    assert(#items == 1 and items[1].preview == "Manual note" and items[1].fileType == "text/plain")
+    finish_text_send = callback
+end
+plugin.peer_menu:onMenuSelect(plugin.peer_menu.item_table[3])
+finish_text_send(true)
+assert(plugin.peer_menu and plugin.service, "Tools Send text should keep the peer list open")
+plugin:stop()
+
+local highlight_registered
+local mock_highlight = {
+    selected_text = { text = "Selected quote" },
+    addToHighlightDialog = function(_, id, factory)
+        assert(id == "localsend-lite")
+        highlight_registered = factory
+    end,
+    onClose = function(self) self.closed = true end,
+}
+local highlight_plugin = setmetatable({ ui = { menu = { registerToMainMenu = function() end }, highlight = mock_highlight } }, { __index = getmetatable(plugin) })
+highlight_plugin:init()
+local hl_button = assert(highlight_registered)(mock_highlight)
+assert(hl_button.text == "LocalSend")
+hl_button.callback()
+assert(mock_highlight.closed and highlight_plugin.peer_menu and highlight_plugin.auto_close_after_send)
+highlight_plugin.service:remember("192.168.0.2", {
+    alias = "Quiet Peach", version = "2.2", protocol = "http", port = 53317, fingerprint = "test",
+})
+highlight_plugin:updatePeers()
+local finish_hl_send
+highlight_plugin.service.send = function(_, _, items, _, callback)
+    assert(#items == 1 and items[1].preview == "Selected quote")
+    finish_hl_send = callback
+end
+highlight_plugin.peer_menu:onMenuSelect(highlight_plugin.peer_menu.item_table[3])
+finish_hl_send(true)
+assert(not highlight_plugin.peer_menu and highlight_plugin.service and highlight_plugin.active_mode == "idle",
+    "Highlight send should close the peer list and keep the service warm")
+mock_highlight.closed = false
+hl_button.callback()
+assert(mock_highlight.closed and highlight_plugin.peer_menu and highlight_plugin.active_mode == "send")
+assert(highlight_plugin.peer_menu.item_table[3].peer.alias == "Quiet Peach",
+    "Warm resume should keep discovered peers immediately selectable")
+highlight_plugin.peer_menu:onMenuSelect(highlight_plugin.peer_menu.item_table[3])
+finish_hl_send(true)
+assert(highlight_plugin.active_mode == "idle")
+socket.gettime = function() return highlight_plugin.idle_deadline + 1 end
+highlight_plugin.poll()
+socket.gettime = real_gettime
+assert(not highlight_plugin.service and not highlight_plugin.active_mode,
+    "Idle keep-alive should stop after timeout")
+
 FileManager.instance.selected_files = { [sample_path] = true, [text_path] = false }
 actions[1].callback()
 assert(plugin.peer_menu and #plugin.send_files == 1 and plugin.send_files[1].path == sample_path)
@@ -240,8 +340,16 @@ for _, locale in ipairs({ "zh_CN", "zh_TW" }) do
     assert(gettext.changeLang(locale))
     local localized_menu = {}
     plugin:addToMainMenu(localized_menu)
-    local receive_action = localized_menu["localsend-lite"].sub_item_table[2]
-    assert(receive_action.text == (locale == "zh_CN" and "接收文件" or "接收檔案"))
+    local text_action = localized_menu["localsend-lite"].sub_item_table[2]
+    local receive_action = localized_menu["localsend-lite"].sub_item_table[3]
+    local alias_action = localized_menu["localsend-lite"].sub_item_table[4]
+    local keep_alive_action = localized_menu["localsend-lite"].sub_item_table[5]
+    local stop_action = localized_menu["localsend-lite"].sub_item_table[6]
+    assert(text_action.text == (locale == "zh_CN" and "发送文本" or "傳送文字"))
+    assert(receive_action.text == "接收")
+    assert(alias_action.text == (locale == "zh_CN" and "设备名称" or "裝置名稱"))
+    assert(keep_alive_action.text_func() == (locale == "zh_CN" and "保活时间：5 分钟" or "保活時間：5 分鐘"))
+    assert(stop_action.text == (locale == "zh_CN" and "停止后台服务" or "停止背景服務"))
     receive_action.callback()
     local localized_alias = plugin.service.info.alias
     assert(localized_alias == alias_for(plugin.service.info.fingerprint, locale))
@@ -253,6 +361,42 @@ for _, locale in ipairs({ "zh_CN", "zh_TW" }) do
     assert(plugin.receive_dialog.status_widget.text:find(locale == "zh_CN" and "当前文件" or "目前檔案", 1, true))
     plugin:stop()
 end
+
+actions[4].callback()
+local alias_input = assert(plugin.alias_dialog)
+alias_input:setInputText("  My Kindle  ")
+for _, button in ipairs(alias_input.buttons[1]) do
+    if button.text == "Save" then button.callback() end
+end
+assert(actions[4].text_func() == "Device name: My Kindle")
+actions[3].callback()
+assert(plugin.service.info.alias == "My Kindle")
+plugin:stop()
+actions[4].callback()
+alias_input = assert(plugin.alias_dialog)
+for _, button in ipairs(alias_input.buttons[1]) do
+    if button.text == "Reset" then button.callback() end
+end
+assert(actions[4].text_func() == "Device name")
+
+actions[5].callback()
+local keep_alive_input = assert(plugin.keep_alive_dialog)
+keep_alive_input:setInputText("10")
+for _, button in ipairs(keep_alive_input.buttons[1]) do
+    if button.text == "Save" then button.callback() end
+end
+assert(actions[5].text_func() == "Keep-alive: 10 min")
+actions[5].callback()
+keep_alive_input = assert(plugin.keep_alive_dialog)
+for _, button in ipairs(keep_alive_input.buttons[1]) do
+    if button.text == "Off" then button.callback() end
+end
+assert(actions[5].text_func() == "Keep-alive: Off")
+actions[3].callback()
+assert(plugin.service and plugin.receive_dialog)
+plugin.receive_dialog:onClose()
+assert(not plugin.service, "Disabling keep-alive should stop the service immediately")
+plugin:saveKeepAliveMinutes(5)
 
 Device.isKindle = function() return true end
 local kindle_network = require("localsend_lite_kindle")
