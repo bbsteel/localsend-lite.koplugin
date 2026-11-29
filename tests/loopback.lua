@@ -64,7 +64,7 @@ local receiver_identity = Identity.open(receiver_dir)
 assert(Identity.open(sender_dir).fingerprint == sender_identity.fingerprint)
 assert(sender_identity.fingerprint ~= receiver_identity.fingerprint)
 
-local approve, received_files = true, {}
+local approve, received_files, received_texts = true, {}, {}
 local waiting_offer, closed_offer
 local sender = Service.new {
     alias = "KOReader sender", identity = sender_identity, port = 53318,
@@ -83,6 +83,9 @@ local receiver = Service.new {
         end,
         offerClosed = function(session) closed_offer = session end,
         received = function(path) received_files[#received_files + 1] = path end,
+        receivedText = function(text, session, message)
+            received_texts[#received_texts + 1] = { text = text, session = session, message = message }
+        end,
     },
 }
 sender:start()
@@ -191,22 +194,34 @@ assert(transfer_log:find("receive.response_sent\tqueued-4.epub\t200", saved_file
 assert(not transfer_log:find(queued_approval.files["4"], 1, true))
 
 waiting_offer = nil
-local text_offer_rejected
+assert(send({ sender:text("hello\n世界") }))
+assert(waiting_offer and #waiting_offer.messages == 1 and waiting_offer.total_files == 0)
+assert(#received_texts == 1 and received_texts[1].text == "hello\n世界")
+assert(receiver.incoming == nil and not lfs.attributes(receiver_dir .. "/message.txt"))
+local saved_text_path = assert(receiver:saveText(received_texts[1].text, received_texts[1].message.name))
+assert(saved_text_path == receiver_dir .. "/message.txt" and read(saved_text_path) == "hello\n世界")
+local saved_duplicate_path = assert(receiver:saveText("second", "note"))
+assert(saved_duplicate_path == receiver_dir .. "/note.txt" and read(saved_duplicate_path) == "second")
+
+local text_fallback = sender:text("fallback body", "fallback.txt")
+text_fallback.preview = nil
+assert(send({ text_fallback }))
+assert(read(receiver_dir .. "/fallback.txt") == "fallback body")
+
+local empty_offer_rejected
 sender:addTask(function(task)
     local status = Http.request(task, peer, sender_identity.client, "/api/localsend/v2/prepare-upload",
-        json.encode({ info = sender.info, files = { message = {
-            id = "message", fileName = "message.txt", size = 5,
-            fileType = "text/plain", preview = "hello",
-        } } }), "application/json")
-    assert(status == 403)
+        json.encode({ info = sender.info, files = {} }), "application/json")
+    assert(status == 400)
 end, function(ok, failure)
     assert(ok, failure)
-    text_offer_rejected = true
+    empty_offer_rejected = true
 end)
-pump(function() return text_offer_rejected end)
-assert(waiting_offer == nil and not lfs.attributes(receiver_dir .. "/message.txt"))
+pump(function() return empty_offer_rejected end)
 
 approve = false
+local declined_text, declined_status = send({ sender:text("declined") })
+assert(not declined_text and declined_status == 403 and #received_texts == 1)
 local success, status = send({ sender:file(source_path) })
 assert(not success and status == 403)
 assert(not lfs.attributes(receiver_dir .. "/sample (2).epub"))
